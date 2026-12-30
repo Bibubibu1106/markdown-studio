@@ -1208,6 +1208,13 @@ console.log(greet('Markdown Studio'));
         }
 
         while (i < text.length) {
+          // Hard line break via backslash + newline
+          if (text[i] === '\\' && text[i + 1] === '\n') {
+            tokens.push({ type: 'br' });
+            i += 2;
+            continue;
+          }
+
           // Escaped char
           if (text[i] === '\\' && i + 1 < text.length && /[\\`*_{}[\]()#+\-.!~=|<>]/.test(text[i + 1])) {
             pushText(text[i + 1]);
@@ -1224,6 +1231,43 @@ console.log(greet('Markdown Studio'));
               const codeContent = text.slice(i + ticks, closeIdx).trim();
               tokens.push({ type: 'code', text: codeContent });
               i = closeIdx + ticks;
+              continue;
+            }
+          }
+
+          // Inline HTML tags (e.g. <br>, <br/>, <br />, <b>, <strong>, <em>, <i>, <del>, <s>, <mark>, <code>, <u>)
+          if (text[i] === '<') {
+            const rest = text.slice(i);
+            const brM = rest.match(/^<br\s*\/?>/i);
+            if (brM) {
+              tokens.push({ type: 'br' });
+              i += brM[0].length;
+              continue;
+            }
+            const tagM = rest.match(/^<(strong|b|em|i|del|s|strike|mark|code|u)(?:\s+[^>]*)?>([\s\S]*?)<\/\1>/i);
+            if (tagM) {
+              const tag = tagM[1].toLowerCase();
+              const inner = tagM[2];
+              if (tag === 'strong' || tag === 'b') {
+                tokens.push({ type: 'bold', children: parseInlineTokens(inner) });
+              } else if (tag === 'em' || tag === 'i') {
+                tokens.push({ type: 'italic', children: parseInlineTokens(inner) });
+              } else if (tag === 'del' || tag === 's' || tag === 'strike') {
+                tokens.push({ type: 'strike', children: parseInlineTokens(inner) });
+              } else if (tag === 'mark') {
+                tokens.push({ type: 'mark', children: parseInlineTokens(inner) });
+              } else if (tag === 'code') {
+                tokens.push({ type: 'code', text: inner });
+              } else if (tag === 'u') {
+                tokens.push({ type: 'underline', children: parseInlineTokens(inner) });
+              }
+              i += tagM[0].length;
+              continue;
+            }
+            const aM = rest.match(/^<a\s+[^>]*href=(["'])([^"']+)\1[^>]*>([\s\S]*?)<\/a>/i);
+            if (aM) {
+              tokens.push({ type: 'link', text: aM[3], url: aM[2], children: parseInlineTokens(aM[3]) });
+              i += aM[0].length;
               continue;
             }
           }
@@ -1564,6 +1608,8 @@ console.log(greet('Markdown Studio'));
           switch (tok.type) {
             case 'text':
               return escapeHtml(tok.text).replace(/\n/g, '<br />');
+            case 'br':
+              return '<br />';
             case 'code':
               return `<code>${escapeHtml(tok.text)}</code>`;
             case 'bold':
@@ -1576,6 +1622,8 @@ console.log(greet('Markdown Studio'));
               return `<del>${renderInlineHtml(tok.children)}</del>`;
             case 'mark':
               return `<mark>${renderInlineHtml(tok.children)}</mark>`;
+            case 'underline':
+              return `<u>${renderInlineHtml(tok.children)}</u>`;
             case 'link':
               return `<a href="${escapeHtml(sanitizeUrl(tok.url))}" target="_blank" rel="noopener noreferrer">${renderInlineHtml(tok.children)}</a>`;
             case 'image':
@@ -1638,6 +1686,8 @@ console.log(greet('Markdown Studio'));
           switch (tok.type) {
             case 'text':
               return tok.text;
+            case 'br':
+              return '\n';
             case 'code':
               return tok.text;
             case 'bold':
@@ -1645,6 +1695,7 @@ console.log(greet('Markdown Studio'));
             case 'bolditalic':
             case 'strike':
             case 'mark':
+            case 'underline':
               return inlineToPlain(tok.children, opts);
             case 'link': {
               const label = inlineToPlain(tok.children, opts);
@@ -1656,7 +1707,7 @@ console.log(greet('Markdown Studio'));
             default:
               return '';
           }
-        }).join('');
+        }).join('').replace(/[ \t]*\n[ \t]*/g, '\n');
       }
 
       function blocksToPlain(blocks, opts) {
@@ -1681,8 +1732,9 @@ console.log(greet('Markdown Studio'));
             case 'list': {
               const lines = b.items.map((it, idx) => {
                 const indent = '  '.repeat(it.level);
-                const text = inlineToPlain(it.tokens, opts);
-                if (!opts.keepBullets) return indent + text;
+                const rawText = inlineToPlain(it.tokens, opts);
+                if (!opts.keepBullets) return indent + rawText.replace(/\n/g, '\n' + indent);
+                const text = rawText.replace(/\n/g, '\n' + indent + '  ');
                 if (it.checked === true) return `${indent}☑ ${text}`;
                 if (it.checked === false) return `${indent}☐ ${text}`;
                 if (it.ordered) return `${indent}${it.num || (idx + 1) + '.'} ${text}`;
@@ -1697,14 +1749,16 @@ console.log(greet('Markdown Studio'));
                 ...b.rows.map((r) => r.map((c) => inlineToPlain(c.tokens, opts)))
               ];
               if (opts.tsvTable) {
-                out.push(matrix.map((row) => row.join('\t')).join('\n'));
+                const escTsv = (cell) => (/[\n\t"]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell);
+                out.push(matrix.map((row) => row.map(escTsv).join('\t')).join('\n'));
               } else {
-                const colWidths = matrix[0].map((_, cIdx) =>
-                  Math.max(...matrix.map((row) => displayWidth(row[cIdx] || '')))
+                const flatMatrix = matrix.map((row) => row.map((cell) => cell.replace(/\s*\n+\s*/g, ' ').trim()));
+                const colWidths = flatMatrix[0].map((_, cIdx) =>
+                  Math.max(...flatMatrix.map((row) => displayWidth(row[cIdx] || '')))
                 );
                 const fmtRow = (row) => row.map((cell, cIdx) => padEndDisplay(cell, colWidths[cIdx])).join('   ');
                 const sep = colWidths.map((w) => '─'.repeat(Math.max(2, w))).join('───');
-                const lines = [fmtRow(matrix[0]), sep, ...matrix.slice(1).map(fmtRow)];
+                const lines = [fmtRow(flatMatrix[0]), sep, ...flatMatrix.slice(1).map(fmtRow)];
                 out.push(lines.join('\n'));
               }
               break;
@@ -1812,6 +1866,9 @@ console.log(greet('Markdown Studio'));
             case 'text':
               runs.push({ text: tok.text, ...state });
               break;
+            case 'br':
+              runs.push({ text: '\n', ...state });
+              break;
             case 'code':
               runs.push({ text: tok.text, ...state, code: true });
               break;
@@ -1829,6 +1886,9 @@ console.log(greet('Markdown Studio'));
               break;
             case 'mark':
               runs.push(...flattenTokensToRuns(tok.children, { ...state, mark: true }));
+              break;
+            case 'underline':
+              runs.push(...flattenTokensToRuns(tok.children, { ...state, underline: true }));
               break;
             case 'link':
               runs.push(...flattenTokensToRuns(tok.children, { ...state, link: true }));
@@ -1931,7 +1991,7 @@ console.log(greet('Markdown Studio'));
           if (lastSeg && !!lastSeg.code === !!atom.code &&
               !!lastSeg.bold === !!atom.bold && !!lastSeg.italic === !!atom.italic &&
               !!lastSeg.strike === !!atom.strike && !!lastSeg.link === !!atom.link &&
-              !!lastSeg.mark === !!atom.mark) {
+              !!lastSeg.mark === !!atom.mark && !!lastSeg.underline === !!atom.underline) {
             const addW = (lastSeg.code && atom.code) ? textW : w;
             lastSeg.text += atom.text;
             lastSeg.width += addW;
@@ -1969,8 +2029,8 @@ console.log(greet('Markdown Studio'));
               }
               ctx.fillStyle = seg.link ? palette.accent : (seg.muted ? palette.muted : palette.text);
               ctx.fillText(seg.text, cx, cy);
-              if (seg.link) {
-                ctx.strokeStyle = palette.accent;
+              if (seg.link || seg.underline) {
+                ctx.strokeStyle = seg.link ? palette.accent : (seg.muted ? palette.muted : palette.text);
                 ctx.lineWidth = 1;
                 ctx.beginPath();
                 ctx.moveTo(cx, cy + 3);
